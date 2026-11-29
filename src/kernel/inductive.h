@@ -86,13 +86,13 @@ inline expr to_cnstr_when_structure(environment const & env, recursor_val const 
     return expand_eta_struct(env, e_type, e);
 }
 
-template<typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP>
-inline optional<expr> inductive_reduce_rec(environment const & env, expr const & e,
+template<typename FIND, typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP>
+inline optional<expr> inductive_reduce_rec(environment const & env, expr const & e, FIND const & find,
                                            WHNF const & whnf, INFER const & infer_type, IS_DEF_EQ const & is_def_eq,
                                            IS_PROP const & is_prop) {
     expr const & rec_fn   = get_app_fn(e);
     if (!is_constant(rec_fn)) return none_expr();
-    optional<constant_info> rec_info = env.find(const_name(rec_fn));
+    optional<constant_info> rec_info = find(const_name(rec_fn));
     if (!rec_info || !rec_info->is_recursor()) return none_expr();
     buffer<expr> rec_args;
     get_app_args(e, rec_args);
@@ -132,6 +132,14 @@ inline optional<expr> inductive_reduce_rec(environment const & env, expr const &
         rhs = mk_app(rhs, nextra, rec_args.data() + major_idx + 1);
     }
     return some_expr(rhs);
+}
+
+template<typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP>
+inline optional<expr> inductive_reduce_rec(environment const & env, expr const & e,
+                                           WHNF const & whnf, INFER const & infer_type,
+                                           IS_DEF_EQ const & is_def_eq, IS_PROP const & is_prop) {
+    return inductive_reduce_rec(env, e, [&](name const & n) { return env.find(n); },
+                                whnf, infer_type, is_def_eq, is_prop);
 }
 
 template<typename WHNF, typename IS_STUCK>

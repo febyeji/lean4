@@ -6,6 +6,7 @@ Author: Leonardo de Moura
 */
 #include <cstring>
 #include "runtime/sharecommon.h"
+#include "util/flat_table.h"
 #include "runtime/hash.h"
 
 namespace lean {
@@ -321,22 +322,181 @@ static inline void inc_st(lean_object * o) {
 #endif
 }
 
+static inline size_t sc_mix_ptr(lean_object * o, unsigned shift) {
+    uint64_t x = reinterpret_cast<uintptr_t>(o) >> 3;
+    x *= 11400714819323198485ULL;
+    return static_cast<size_t>(x >> shift);
+}
+
+static inline uint32_t sc_fold_hash(uint64_t h) {
+    return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
+static inline size_t sc_mix_u32(uint32_t h, unsigned shift) {
+    uint64_t x = h;
+    x ^= x >> 16;
+    x *= 11400714819323198485ULL;
+    return static_cast<size_t>(x >> shift);
+}
+
+static inline size_t sc_set_bytes(size_t cap) {
+    return cap * (sizeof(lean_object *) + sizeof(uint32_t));
+}
+
+static inline uint32_t * sc_set_hashes(lean_object ** objs, size_t cap) {
+    return reinterpret_cast<uint32_t *>(objs + cap);
+}
+
+sharecommon_quick_fn::~sharecommon_quick_fn() {
+    if (m_cache_slots) {
+        flat_free(m_cache_slots, m_cache_cap * sizeof(cache_slot));
+    }
+    if (m_set_objs) {
+        flat_free(m_set_objs, sc_set_bytes(m_set_cap));
+    }
+}
+
+void sharecommon_quick_fn::grow_cache() {
+    if (m_cache_cap == 0) {
+        cache_slot * new_slots = static_cast<cache_slot *>(flat_alloc_zeroed(32 * sizeof(cache_slot)));
+        m_cache_slots = new_slots;
+        m_cache_cap = 32;
+        m_cache_shift = 59;
+        return;
+    }
+    cache_slot * old_slots = m_cache_slots;
+    size_t old_cap = m_cache_cap;
+    size_t new_cap = flat_double_capacity(old_cap, sizeof(cache_slot));
+    unsigned new_shift = m_cache_shift - 1;
+    cache_slot * new_slots = static_cast<cache_slot *>(flat_alloc_zeroed(new_cap * sizeof(cache_slot)));
+    size_t mask = new_cap - 1;
+    for (size_t j = 0; j < old_cap; ++j) {
+        if (old_slots[j].m_key) {
+            size_t i = sc_mix_ptr(old_slots[j].m_key, new_shift);
+            while (new_slots[i].m_key)
+                i = (i + 1) & mask;
+            new_slots[i] = old_slots[j];
+        }
+    }
+    m_cache_slots = new_slots;
+    m_cache_cap = new_cap;
+    m_cache_shift = new_shift;
+    flat_free(old_slots, old_cap * sizeof(cache_slot));
+}
+
+void sharecommon_quick_fn::grow_set() {
+    if (m_set_cap == 0) {
+        lean_object ** new_objs = static_cast<lean_object **>(flat_alloc_zeroed(sc_set_bytes(32)));
+        m_set_objs = new_objs;
+        m_set_cap = 32;
+        m_set_shift = 59;
+        return;
+    }
+    lean_object ** old_objs = m_set_objs;
+    size_t old_cap = m_set_cap;
+    size_t new_cap = flat_double_capacity(old_cap, sc_set_bytes(1));
+    unsigned new_shift = m_set_shift - 1;
+    uint32_t * old_hashes = sc_set_hashes(old_objs, old_cap);
+    lean_object ** new_objs = static_cast<lean_object **>(flat_alloc_zeroed(sc_set_bytes(new_cap)));
+    uint32_t * new_hashes = sc_set_hashes(new_objs, new_cap);
+    size_t mask = new_cap - 1;
+    for (size_t j = 0; j < old_cap; ++j) {
+        if (lean_object * obj = old_objs[j]) {
+            uint32_t h32 = old_hashes[j];
+            size_t i = sc_mix_u32(h32, new_shift);
+            while (new_objs[i])
+                i = (i + 1) & mask;
+            new_objs[i] = obj;
+            new_hashes[i] = h32;
+        }
+    }
+    m_set_objs = new_objs;
+    m_set_cap = new_cap;
+    m_set_shift = new_shift;
+    flat_free(old_objs, sc_set_bytes(old_cap));
+}
+
+lean_object * sharecommon_quick_fn::cache_find(lean_object * a) const {
+    if (m_cache_cap == 0)
+        return nullptr;
+    size_t mask = m_cache_cap - 1;
+    size_t i = sc_mix_ptr(a, m_cache_shift);
+    while (lean_object * k = m_cache_slots[i].m_key) {
+        if (k == a)
+            return m_cache_slots[i].m_val;
+        i = (i + 1) & mask;
+    }
+    return nullptr;
+}
+
+void sharecommon_quick_fn::cache_insert(lean_object * a, lean_object * r) {
+    if (m_cache_cap == 0 || m_cache_size >= m_cache_cap - m_cache_cap / 4)
+        grow_cache();
+    size_t mask = m_cache_cap - 1;
+    size_t i = sc_mix_ptr(a, m_cache_shift);
+    while (lean_object * k = m_cache_slots[i].m_key) {
+        if (k == a)
+            return;
+        i = (i + 1) & mask;
+    }
+    m_cache_slots[i] = cache_slot{a, r};
+    m_cache_size++;
+}
+
+lean_object * sharecommon_quick_fn::set_find(lean_object * a) const {
+    if (m_set_cap == 0)
+        return nullptr;
+    uint32_t h32 = sc_fold_hash(lean_sharecommon_hash(a));
+    uint32_t * hashes = sc_set_hashes(m_set_objs, m_set_cap);
+    size_t mask = m_set_cap - 1;
+    size_t i = sc_mix_u32(h32, m_set_shift);
+    while (lean_object * obj = m_set_objs[i]) {
+        if (hashes[i] == h32 && lean_sharecommon_eq(obj, a))
+            return obj;
+        i = (i + 1) & mask;
+    }
+    return nullptr;
+}
+
+lean_object * sharecommon_quick_fn::set_find_or_insert(lean_object * obj) {
+    uint32_t h32 = sc_fold_hash(lean_sharecommon_hash(obj));
+    size_t i = 0;
+    if (m_set_cap > 0) {
+        uint32_t * hashes = sc_set_hashes(m_set_objs, m_set_cap);
+        size_t mask = m_set_cap - 1;
+        i = sc_mix_u32(h32, m_set_shift);
+        while (lean_object * cur = m_set_objs[i]) {
+            if (hashes[i] == h32 && lean_sharecommon_eq(cur, obj))
+                return cur;
+            i = (i + 1) & mask;
+        }
+    }
+    if (m_set_cap == 0 || m_set_size >= m_set_cap - m_set_cap / 4) {
+        grow_set();
+        size_t mask = m_set_cap - 1;
+        i = sc_mix_u32(h32, m_set_shift);
+        while (m_set_objs[i])
+            i = (i + 1) & mask;
+    }
+    m_set_objs[i] = obj;
+    sc_set_hashes(m_set_objs, m_set_cap)[i] = h32;
+    m_set_size++;
+    return obj;
+}
+
 lean_object * sharecommon_quick_fn::check_cache(lean_object * a) {
     if (!lean_is_exclusive(a)) {
         // We only check the cache if `a` is a shared object
-        auto it = m_cache.find(a);
-        if (it != m_cache.end()) {
+        if (lean_object * r = cache_find(a)) {
             // All objects stored in the range of `m_cache` are single threaded.
-            lean_assert(lean_is_st(it->second));
+            lean_assert(lean_is_st(r));
             // We increment the reference counter because this object
             // will be returned by `lean_sharecommon_quick` or stored into a new object.
-            inc_st(it->second);
-            return it->second;
+            inc_st(r);
+            return r;
         }
         if (m_check_set) {
-            auto it = m_set.find(a);
-            if (it != m_set.end()) {
-                lean_object * result = *it;
+            if (lean_object * result = set_find(a)) {
                 lean_assert(lean_is_st(result));
                 inc_st(result);
                 return result;
@@ -352,15 +512,9 @@ lean_object * sharecommon_quick_fn::check_cache(lean_object * a) {
 lean_object * sharecommon_quick_fn::save(lean_object * a, lean_object * new_a) {
     lean_assert(lean_is_st(new_a));
     lean_assert(lean_internal_get_rc(new_a) == 1);
-    auto it = m_set.find(new_a);
-    lean_object * result;
-    if (it == m_set.end()) {
-        // `new_a` is a new object
-        m_set.insert(new_a);
-        result = new_a;
-    } else {
+    lean_object * result = set_find_or_insert(new_a);
+    if (result != new_a) {
         // We already have a maximally shared object that is equal to `new_a`
-        result = *it;
         DEBUG_CODE({
                 if (lean_is_ctor(new_a)) {
                     lean_assert(lean_is_ctor(result));
@@ -379,21 +533,15 @@ lean_object * sharecommon_quick_fn::save(lean_object * a, lean_object * new_a) {
     }
     if (!lean_is_exclusive(a)) {
         // We only cache the result if `a` is a shared object.
-        m_cache.insert(std::make_pair(a, result));
+        cache_insert(a, result);
     }
     lean_assert(result == new_a || lean_internal_get_rc(result) > 1);
     lean_assert(result != new_a || lean_internal_get_rc(result) == 1);
     return result;
 }
 
-// `sarray` and `string`
 lean_object * sharecommon_quick_fn::visit_terminal(lean_object * a) {
-    auto it = m_set.find(a);
-    if (it == m_set.end()) {
-        m_set.insert(a);
-    } else {
-        a = *it;
-    }
+    a = set_find_or_insert(a);
     lean_inc_ref(a);
     return a;
 }

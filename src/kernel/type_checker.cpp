@@ -98,8 +98,18 @@ expr type_checker::infer_fvar(expr const & e) {
     }
 }
 
+optional<constant_info> type_checker::find_const(name const & n) const {
+    return m_st->m_env_cache.find(m_st->m_env, n);
+}
+
+constant_info type_checker::get_const(name const & n) const {
+    if (optional<constant_info> r = find_const(n))
+        return *r;
+    throw unknown_constant_exception(m_st->m_env, n);
+}
+
 expr type_checker::infer_constant(expr const & e, bool infer_only) {
-    constant_info info = env().get(const_name(e));
+    constant_info info = get_const(const_name(e));
     auto const & ps = info.get_lparams();
     auto const & ls = const_levels(e);
     if (length(ps) != length(ls))
@@ -249,14 +259,14 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
     name const & I_name  = const_name(I);
     if (I_name != proj_sname(e))
         throw invalid_proj_exception(env(), m_lctx, e);
-    constant_info I_info = env().get(I_name);
+    constant_info I_info = get_const(I_name);
     if (!I_info.is_inductive())
         throw invalid_proj_exception(env(), m_lctx, e);
     inductive_val I_val = I_info.to_inductive_val();
     if (length(I_val.get_cnstrs()) != 1 || args.size() != I_val.get_nparams() + I_val.get_nindices())
         throw invalid_proj_exception(env(), m_lctx, e);
 
-    constant_info c_info = env().get(head(I_val.get_cnstrs()));
+    constant_info c_info = get_const(head(I_val.get_cnstrs()));
     expr r = instantiate_type_lparams(c_info, const_levels(I));
     for (size_t i = 0; i < I_val.get_nparams(); i++) {
         lean_assert(i < args.size());
@@ -321,9 +331,8 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     scope_rec_depth guard;
     check_system("type checker", /* do_check_interrupted */ true);
 
-    auto it = m_st->m_infer_type[infer_only].find(e);
-    if (it != m_st->m_infer_type[infer_only].end())
-        return it->second;
+    if (lean_object * cached = m_st->m_infer_type[infer_only].find_raw(e))
+        return expr(cached, true);
 
     expr r;
     switch (e.kind()) {
@@ -345,7 +354,7 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     case expr_kind::Let:      r = infer_let(e, infer_only);            break;
     }
 
-    m_st->m_infer_type[infer_only].insert(mk_pair(e, r));
+    m_st->m_infer_type[infer_only].insert(e, r);
     return r;
 }
 
@@ -377,7 +386,7 @@ bool type_checker::is_prop(expr const & e) {
 }
 
 optional<expr> type_checker::inductive_reduce_recursor(expr const & e, bool cheap_rec, bool cheap_proj) {
-    return inductive_reduce_rec(env(), e,
+    return inductive_reduce_rec(env(), e, [&](name const & n) { return find_const(n); },
                                 [&](expr const & e) { return cheap_rec ? whnf_core(e, cheap_rec, cheap_proj) : whnf(e); },
                                 [&](expr const & e) { return infer(e); },
                                 [&](expr const & e1, expr const & e2) { return is_def_eq(e1, e2); },
@@ -416,7 +425,7 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, size_t
     expr const & mk = get_app_args(c, args);
     if (!is_constant(mk))
         return none_expr();
-    constant_info mk_info = env().get(const_name(mk));
+    constant_info mk_info = get_const(const_name(mk));
     if (!mk_info.is_constructor())
         return none_expr();
     constructor_val mk_val = mk_info.to_constructor_val();
@@ -488,9 +497,8 @@ expr type_checker::whnf_core_cached(expr const & e, bool cheap_rec, bool cheap_p
     }
 
     if (cache) {
-        auto it = m_st->m_whnf_core.find(e);
-        if (it != m_st->m_whnf_core.end())
-            return it->second;
+        if (lean_object * cached = m_st->m_whnf_core.find_raw(e))
+            return expr(cached, true);
     }
 
     // do the actual work
@@ -546,7 +554,7 @@ expr type_checker::whnf_core_cached(expr const & e, bool cheap_rec, bool cheap_p
     }
 
     if (cache && !cheap_rec && !cheap_proj) {
-        m_st->m_whnf_core.insert(mk_pair(e, r));
+        m_st->m_whnf_core.insert(e, r);
     }
     return r;
 }
@@ -556,50 +564,44 @@ expr type_checker::whnf_core_cached(expr const & e, bool cheap_rec, bool cheap_p
 optional<constant_info> type_checker::is_delta(expr const & e) const {
     expr const & f = get_app_fn(e);
     if (is_constant(f)) {
-        if (optional<constant_info> info = env().find(const_name(f)))
+        if (optional<constant_info> info = find_const(const_name(f)))
             if (info->has_value() && length(const_levels(f)) == info->get_num_lparams())
                 return info;
     }
     return none_constant_info();
 }
 
-optional<expr> type_checker::unfold_definition_core(expr const & e) {
-    if (is_constant(e)) {
-        if (auto d = is_delta(e)) {
-            levels const & us = const_levels(e);
-            size_t len = length(us);
-            if (m_diag) {
-                m_diag->record_unfold(d->get_name());
-            }
-            if (len > 0) {
-                auto it = m_st->m_unfold.find(e);
-                if (it != m_st->m_unfold.end())
-                    return some_expr(it->second);
-                expr result = instantiate_value_lparams(*d, us);
-                m_st->m_unfold.insert(mk_pair(e, result));
-                return some_expr(result);
-            } else {
-                return some_expr(instantiate_value_lparams(*d, us));
-            }
-        }
+expr type_checker::unfold_definition_core_with_info(expr const & e, constant_info const & d) {
+    levels const & us = const_levels(e);
+    if (m_diag) {
+        m_diag->record_unfold(d.get_name());
     }
-    return none_expr();
+    if (!is_nil(us)) {
+        if (lean_object * cached = m_st->m_unfold.find_raw(e))
+            return expr(cached, true);
+        expr result = instantiate_value_lparams(d, us);
+        m_st->m_unfold.insert(e, result);
+        return result;
+    } else {
+        return instantiate_value_lparams(d, us);
+    }
 }
 
-/* Unfold head(e) if it is a constant */
-optional<expr> type_checker::unfold_definition(expr const & e) {
+expr type_checker::unfold_definition_with_info(expr const & e, constant_info const & d) {
     if (is_app(e)) {
-        expr f0 = get_app_fn(e);
-        if (auto f  = unfold_definition_core(f0)) {
-            buffer<expr> args;
-            get_app_rev_args(e, args);
-            return some_expr(mk_rev_app(*f, args));
-        } else {
-            return none_expr();
-        }
+        buffer<expr> args;
+        expr const & f0 = get_app_rev_args(e, args);
+        expr f = unfold_definition_core_with_info(f0, d);
+        return mk_rev_app(f, args);
     } else {
-        return unfold_definition_core(e);
+        return unfold_definition_core_with_info(e, d);
     }
+}
+
+optional<expr> type_checker::unfold_definition(expr const & e) {
+    if (auto info = is_delta(e))
+        return some_expr(unfold_definition_with_info(e, *info));
+    return none_expr();
 }
 
 expr mk_bool_true();
@@ -723,21 +725,20 @@ expr type_checker::whnf(expr const & e) {
     }
 
     // check cache
-    auto it = m_st->m_whnf.find(e);
-    if (it != m_st->m_whnf.end())
-        return it->second;
+    if (lean_object * cached = m_st->m_whnf.find_raw(e))
+        return expr(cached, true);
 
     expr t = e;
     while (true) {
         expr t1 = whnf_core(t);
         if (auto v = reduce_nat(t1)) {
-            m_st->m_whnf.insert(mk_pair(e, *v));
+            m_st->m_whnf.insert(e, *v);
             return *v;
         } else if (auto next_t = unfold_definition(t1)) {
             t = *next_t;
         } else {
             auto r = t1;
-            m_st->m_whnf.insert(mk_pair(e, r));
+            m_st->m_whnf.insert(e, r);
             return r;
         }
     }
@@ -846,7 +847,7 @@ optional<expr> type_checker::eta_expand_iota_reduce_recursor(expr const & s) {
     expr const & s_fn = get_app_args(s, s_args);
     if (!is_constant(s_fn)) return none_expr();
     name s_fn_name = const_name(s_fn);
-    constant_info s_info = env().get(s_fn_name);
+    constant_info s_info = get_const(s_fn_name);
     if (!s_info.is_recursor()) return none_expr();
     recursor_val rec_val = s_info.to_recursor_val();
     if (s_args.size() > rec_val.get_major_idx()) return none_expr();
@@ -888,7 +889,7 @@ bool type_checker::try_eta_struct_core(expr const & t_, expr const & s_) {
     expr s = s_;
     expr sf = get_app_fn(s);
     if (!is_constant(sf)) return false;
-    constant_info sf_info = env().get(const_name(sf));
+    constant_info sf_info = get_const(const_name(sf));
     if (!sf_info.is_constructor()) return false;
     constructor_val sf_val = sf_info.to_constructor_val();
     if (!is_non_rec_structure(env(), sf_val.get_induct())) return false;
@@ -956,40 +957,40 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
 
 bool type_checker::failed_before(expr const & t, expr const & s) const {
     if (hash(t) < hash(s)) {
-        return m_st->m_failure.find(mk_pair(t, s)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(t, s);
     } else if (hash(t) > hash(s)) {
-        return m_st->m_failure.find(mk_pair(s, t)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(s, t);
     } else {
         return
-            m_st->m_failure.find(mk_pair(t, s)) != m_st->m_failure.end() ||
-            m_st->m_failure.find(mk_pair(s, t)) != m_st->m_failure.end();
+            m_st->m_failure.contains(t, s) ||
+            m_st->m_failure.contains(s, t);
     }
 }
 
 void type_checker::cache_failure(expr const & t, expr const & s) {
     if (hash(t) <= hash(s))
-        m_st->m_failure.insert(mk_pair(t, s));
+        m_st->m_failure.insert(t, s);
     else
-        m_st->m_failure.insert(mk_pair(s, t));
+        m_st->m_failure.insert(s, t);
 }
 
 bool type_checker::succeeded_before(expr const & t, expr const & s) const {
     if (hash(t) < hash(s)) {
-        return m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end();
+        return m_st->m_success.contains(t, s);
     } else if (hash(t) > hash(s)) {
-        return m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
+        return m_st->m_success.contains(s, t);
     } else {
         return
-            m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end() ||
-            m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
+            m_st->m_success.contains(t, s) ||
+            m_st->m_success.contains(s, t);
     }
 }
 
 void type_checker::cache_success(expr const & t, expr const & s) {
     if (hash(t) <= hash(s))
-        m_st->m_success.insert(mk_pair(t, s));
+        m_st->m_success.insert(t, s);
     else
-        m_st->m_success.insert(mk_pair(s, t));
+        m_st->m_success.insert(s, t);
 }
 
 /**
@@ -1029,21 +1030,21 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
         if (auto s_n_new = try_unfold_proj_app(s_n)) {
             s_n = *s_n_new;
         } else {
-            t_n = whnf_core(*unfold_definition(t_n), false, true);
+            t_n = whnf_core(unfold_definition_with_info(t_n, *d_t), false, true);
         }
     } else if (!d_t && d_s) {
         /* If `t_n` is a projection application, we try to unfold it instead. See comment above. */
         if (auto t_n_new = try_unfold_proj_app(t_n)) {
             t_n = *t_n_new;
         } else {
-            s_n = whnf_core(*unfold_definition(s_n), false, true);
+            s_n = whnf_core(unfold_definition_with_info(s_n, *d_s), false, true);
         }
     } else {
         int c = compare(d_t->get_hints(), d_s->get_hints());
         if (c < 0) {
-            t_n = whnf_core(*unfold_definition(t_n), false, true);
+            t_n = whnf_core(unfold_definition_with_info(t_n, *d_t), false, true);
         } else if (c > 0) {
-            s_n = whnf_core(*unfold_definition(s_n), false, true);
+            s_n = whnf_core(unfold_definition_with_info(s_n, *d_s), false, true);
         } else {
             if (is_app(t_n) && is_app(s_n) && is_eqp(*d_t, *d_s) && d_t->get_hints().is_regular()) {
                 // Optimization:
@@ -1059,8 +1060,8 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
                     }
                 }
             }
-            t_n = whnf_core(*unfold_definition(t_n), false, true);
-            s_n = whnf_core(*unfold_definition(s_n), false, true);
+            t_n = whnf_core(unfold_definition_with_info(t_n, *d_t), false, true);
+            s_n = whnf_core(unfold_definition_with_info(s_n, *d_s), false, true);
         }
     }
     switch (quick_is_def_eq(t_n, s_n)) {
@@ -1171,8 +1172,8 @@ bool type_checker::is_def_eq_unit_like(expr const & t, expr const & s) {
     expr I = get_app_fn(t_type);
     if (!is_constant(I) || !is_non_rec_structure(env(), const_name(I)))
         return false;
-    name ctor_name = head(env().get(const_name(I)).to_inductive_val().get_cnstrs());
-    constructor_val ctor_val = env().get(ctor_name).to_constructor_val();
+    name ctor_name = head(get_const(const_name(I)).to_inductive_val().get_cnstrs());
+    constructor_val ctor_val = get_const(ctor_name).to_constructor_val();
     if (ctor_val.get_nfields() != 0)
         return false;
     return is_def_eq_core(t_type, infer_type(s));
