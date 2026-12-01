@@ -255,12 +255,21 @@ instance : Inhabited (SimpM α) where
   default := fun _ _ _ => default
 
 partial def lambdaTelescopeDSimp (e : Expr) (k : Array Expr → Expr → SimpM α) : SimpM α := do
-  go #[] e
+  match e with
+  | .lam n d b c =>
+    let d ← dsimp d
+    if b.isLambda then
+      withLocalDecl n c d fun x => go #[x] b
+    else
+      withLocalDecl n c d fun x => k #[x] (b.instantiate1 x)
+  | _ => k #[] e
 where
   go (xs : Array Expr) (e : Expr) : SimpM α := do
     match e with
-    | .lam n d b c => withLocalDecl n c (← dsimp d) fun x => go (xs.push x) (b.instantiate1 x)
-    | e => k xs e
+    | .lam n d b c =>
+      let d := d.instantiateRev xs
+      withLocalDecl n c (← dsimp d) fun x => go (xs.push x) b
+    | e => k xs (e.instantiateRev xs)
 
 /--
 We use `withNewLemmas` whenever updating the local context.
