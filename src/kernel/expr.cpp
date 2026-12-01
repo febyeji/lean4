@@ -64,7 +64,7 @@ bool is_atomic(expr const & e) {
 }
 
 extern "C" uint8 lean_expr_binder_info(object * e);
-binder_info binding_info(expr const & e) { return static_cast<binder_info>(lean_expr_binder_info(e.to_obj_arg())); }
+binder_info binding_info_core(expr const & e) { return static_cast<binder_info>(lean_expr_binder_info(e.to_obj_arg())); }
 
 extern "C" object * lean_lit_type(obj_arg e);
 expr lit_type(literal const & lit) { return expr(lean_lit_type(lit.to_obj_arg())); }
@@ -104,15 +104,43 @@ extern "C" LEAN_EXPORT uint64_t lean_expr_mk_data(uint32_t hash, object * bvarRa
     + (((uint64_t) r) << 44);
 }
 
-inline uint16_t get_approx_depth(uint64_t data) { return (data >> 32) & 255; }
-inline uint32_t get_bvar_range(uint64_t data) { return data >> 44; }
+static uint32_t data_depth(uint64_t data) { return (data >> 32) & 255; }
+static uint32_t data_range(uint64_t data) { return data >> 44; }
+
+// The constructor tags and hash order must agree with the computed field Expr.data.
+static uint64_t pack_data(uint32_t hash, uint32_t depth, uint32_t range, uint64_t children) {
+    return hash | (static_cast<uint64_t>(std::min(depth, 255u)) << 32)
+        | (children & (uint64_t{15} << 40)) | (static_cast<uint64_t>(range) << 44);
+}
+
+static uint64_t mk_app_data_inline(uint64_t f, uint64_t a) {
+    return pack_data(lean_uint32_mix_hash(f, a), std::max(data_depth(f), data_depth(a)) + 1,
+                     std::max(data_range(f), data_range(a)), f | a);
+}
+
+static uint32_t under_binder(uint64_t b) {
+    uint32_t range = data_range(b);
+    return range == 0 ? 0 : range - 1;
+}
+
+static uint64_t mk_binder_data_inline(expr_kind kind, uint64_t t, uint64_t b) {
+    uint32_t h = lean_uint32_mix_hash(lean_uint32_mix_hash(kind == expr_kind::Lambda ? 29 : 31, t), b);
+    return pack_data(h, std::max(data_depth(t), data_depth(b)) + 1,
+                     std::max(data_range(t), under_binder(b)), t | b);
+}
+
+static uint64_t mk_let_data_inline(bool nondep, uint64_t t, uint64_t v, uint64_t b) {
+    uint32_t h = lean_uint32_mix_hash(lean_uint32_mix_hash(lean_uint32_mix_hash(nondep ? 41 : 37, t), v), b);
+    return pack_data(h, std::max({data_depth(t), data_depth(v), data_depth(b)}) + 1,
+                     std::max({data_range(t), data_range(v), under_binder(b)}), t | v | b);
+}
+
+static uint64_t mk_mdata_data_inline(uint64_t e) {
+    return pack_data(lean_uint32_mix_hash(19, e), data_depth(e) + 1, data_range(e), e);
+}
 
 extern "C" LEAN_EXPORT uint64_t lean_expr_mk_app_data(uint64_t fData, uint64_t aData) {
-  uint16_t depth = std::max(get_approx_depth(fData), get_approx_depth(aData)) + 1;
-  if (depth > 255) depth = 255;
-  uint32_t range = std::max(get_bvar_range(fData), get_bvar_range(aData));
-  uint32_t h = lean_uint32_mix_hash(static_cast<uint32_t>(fData), static_cast<uint32_t>(aData));
-  return ((fData | aData) & (((uint64_t) 15) << 40)) | ((uint64_t) h) | (((uint64_t) depth) << 32) | (((uint64_t) range) << 44);
+    return mk_app_data_inline(fData, aData);
 }
 
 // =======================================
@@ -134,13 +162,35 @@ extern "C" object * lean_expr_mk_lit(obj_arg l);
 expr mk_lit(literal const & l) { return expr(lean_expr_mk_lit(l.to_obj_arg())); }
 
 extern "C" object * lean_expr_mk_mdata(obj_arg m, obj_arg e);
-expr mk_mdata(kvmap const & m, expr const & e) { return expr(lean_expr_mk_mdata(m.to_obj_arg(), e.to_obj_arg())); }
+expr mk_mdata(kvmap const & m, expr const & e) {
+    uint64_t data = mk_mdata_data_inline(get_data(e));
+    object * r = alloc_cnstr(static_cast<unsigned>(expr_kind::MData), 2, 8);
+    cnstr_set(r, 0, m.to_obj_arg());
+    cnstr_set(r, 1, e.to_obj_arg());
+    lean_ctor_set_uint64(r, 2*sizeof(object*), data);
+    lean_assert(data == get_data(expr(lean_expr_mk_mdata(m.to_obj_arg(), e.to_obj_arg()))));
+    return expr(r);
+}
 
 extern "C" object * lean_expr_mk_proj(obj_arg s, obj_arg idx, obj_arg e);
 expr mk_proj(name const & s, nat const & idx, expr const & e) { return expr(lean_expr_mk_proj(s.to_obj_arg(), idx.to_obj_arg(), e.to_obj_arg())); }
 
 extern "C" object * lean_expr_mk_bvar(obj_arg idx);
-expr mk_bvar(nat const & idx) { return expr(lean_expr_mk_bvar(idx.to_obj_arg())); }
+expr mk_bvar(nat const & idx) {
+    if (idx.is_small()) {
+        size_t i = idx.get_small_value();
+        if (i < 1048575) {
+            uint32_t h = static_cast<uint32_t>(lean_uint64_mix_hash(7ULL, static_cast<uint64_t>(i)));
+            uint64_t data = static_cast<uint64_t>(h) | (static_cast<uint64_t>(i + 1) << 44);
+            object * r = alloc_cnstr(static_cast<unsigned>(expr_kind::BVar), 1, 8);
+            cnstr_set(r, 0, idx.to_obj_arg());
+            lean_ctor_set_uint64(r, sizeof(object*), data);
+            lean_assert(data == get_data(expr(lean_expr_mk_bvar(idx.to_obj_arg()))));
+            return expr(r);
+        }
+    }
+    return expr(lean_expr_mk_bvar(idx.to_obj_arg()));
+}
 
 extern "C" object * lean_expr_mk_fvar(obj_arg n);
 expr mk_fvar(name const & n) { return expr(lean_expr_mk_fvar(n.to_obj_arg())); }
@@ -149,19 +199,43 @@ extern "C" object * lean_expr_mk_const(obj_arg n, obj_arg ls);
 expr mk_const(name const & n, levels const & ls) { return expr(lean_expr_mk_const(n.to_obj_arg(), ls.to_obj_arg())); }
 
 extern "C" object * lean_expr_mk_app(obj_arg f, obj_arg a);
-expr mk_app(expr const & f, expr const & a) { return expr(lean_expr_mk_app(f.to_obj_arg(), a.to_obj_arg())); }
+expr mk_app(expr const & f, expr const & a) {
+    uint64_t data = mk_app_data_inline(get_data(f), get_data(a));
+    object * r = alloc_cnstr(static_cast<unsigned>(expr_kind::App), 2, 8);
+    cnstr_set(r, 0, f.to_obj_arg());
+    cnstr_set(r, 1, a.to_obj_arg());
+    lean_ctor_set_uint64(r, 2*sizeof(object*), data);
+    lean_assert(data == get_data(expr(lean_expr_mk_app(f.to_obj_arg(), a.to_obj_arg()))));
+    return expr(r);
+}
 
 extern "C" object * lean_expr_mk_sort(obj_arg l);
 expr mk_sort(level const & l) { return expr(lean_expr_mk_sort(l.to_obj_arg())); }
 
 extern "C" object * lean_expr_mk_lambda(obj_arg n, obj_arg t, obj_arg e, uint8 bi);
 expr mk_lambda(name const & n, expr const & t, expr const & e, binder_info bi) {
-    return expr(lean_expr_mk_lambda(n.to_obj_arg(), t.to_obj_arg(), e.to_obj_arg(), static_cast<uint8>(bi)));
+    uint64_t data = mk_binder_data_inline(expr_kind::Lambda, get_data(t), get_data(e));
+    object * r = alloc_cnstr(static_cast<unsigned>(expr_kind::Lambda), 3, 9);
+    cnstr_set(r, 0, n.to_obj_arg());
+    cnstr_set(r, 1, t.to_obj_arg());
+    cnstr_set(r, 2, e.to_obj_arg());
+    lean_ctor_set_uint64(r, 3*sizeof(object*), data);
+    lean_ctor_set_uint8(r, 3*sizeof(object*) + sizeof(uint64_t), static_cast<uint8>(bi));
+    lean_assert(data == get_data(expr(lean_expr_mk_lambda(n.to_obj_arg(), t.to_obj_arg(), e.to_obj_arg(), static_cast<uint8>(bi)))));
+    return expr(r);
 }
 
 extern "C" object * lean_expr_mk_forall(obj_arg n, obj_arg t, obj_arg e, uint8 bi);
 expr mk_pi(name const & n, expr const & t, expr const & e, binder_info bi) {
-    return expr(lean_expr_mk_forall(n.to_obj_arg(), t.to_obj_arg(), e.to_obj_arg(), static_cast<uint8>(bi)));
+    uint64_t data = mk_binder_data_inline(expr_kind::Pi, get_data(t), get_data(e));
+    object * r = alloc_cnstr(static_cast<unsigned>(expr_kind::Pi), 3, 9);
+    cnstr_set(r, 0, n.to_obj_arg());
+    cnstr_set(r, 1, t.to_obj_arg());
+    cnstr_set(r, 2, e.to_obj_arg());
+    lean_ctor_set_uint64(r, 3*sizeof(object*), data);
+    lean_ctor_set_uint8(r, 3*sizeof(object*) + sizeof(uint64_t), static_cast<uint8>(bi));
+    lean_assert(data == get_data(expr(lean_expr_mk_forall(n.to_obj_arg(), t.to_obj_arg(), e.to_obj_arg(), static_cast<uint8>(bi)))));
+    return expr(r);
 }
 
 static name * g_default_name = nullptr;
@@ -171,7 +245,16 @@ expr mk_arrow(expr const & t, expr const & e) {
 
 extern "C" object * lean_expr_mk_let(object * n, object * t, object * v, object * b, uint8 nondep);
 expr mk_let(name const & n, expr const & t, expr const & v, expr const & b, bool nondep) {
-    return expr(lean_expr_mk_let(n.to_obj_arg(), t.to_obj_arg(), v.to_obj_arg(), b.to_obj_arg(), nondep));
+    uint64_t data = mk_let_data_inline(nondep, get_data(t), get_data(v), get_data(b));
+    object * r = alloc_cnstr(static_cast<unsigned>(expr_kind::Let), 4, 9);
+    cnstr_set(r, 0, n.to_obj_arg());
+    cnstr_set(r, 1, t.to_obj_arg());
+    cnstr_set(r, 2, v.to_obj_arg());
+    cnstr_set(r, 3, b.to_obj_arg());
+    lean_ctor_set_uint64(r, 4*sizeof(object*), data);
+    lean_ctor_set_uint8(r, 4*sizeof(object*) + sizeof(uint64_t), nondep);
+    lean_assert(data == get_data(expr(lean_expr_mk_let(n.to_obj_arg(), t.to_obj_arg(), v.to_obj_arg(), b.to_obj_arg(), nondep))));
+    return expr(r);
 }
 
 static expr * g_Prop  = nullptr;
@@ -377,18 +460,21 @@ expr lower_loose_bvars(expr const & e, size_t start, size_t d) {
     lean_assert(start >= d);
     // The loose bvar range has 20 bits. Narrowing keeps the arithmetic of this hot traversal at 32 bits.
     unsigned s = static_cast<unsigned>(start);
-    return replace_tpl(e, [=](expr const & e, unsigned offset) -> optional<expr> {
-            unsigned s1 = s + offset;
-            if (is_bvar(e) && bvar_idx(e) >= s1) {
-                lean_assert(bvar_idx(e) >= offset + d);
-                return some_expr(mk_bvar(bvar_idx(e) - nat(d)));
-            } else {
-                return none_expr();
-            }
-        }, true, [=](expr const & e, unsigned offset) {
-            unsigned s1 = s + offset;
-            return s1 < s || s1 >= get_loose_bvar_range(e);
-        });
+    struct policy {
+        unsigned m_start;
+        size_t m_delta;
+        bool can_skip(expr const & e, unsigned offset) const {
+            unsigned start = m_start + offset;
+            return start < m_start || start >= get_loose_bvar_range(e);
+        }
+        optional<expr> visit_unmemoized(expr const &, unsigned) const { return none_expr(); }
+        optional<expr> visit_memoized_leaf(expr const & e, unsigned) const {
+            if (is_bvar(e))
+                return some_expr(mk_bvar(bvar_idx(e) - nat(m_delta)));
+            return none_expr();
+        }
+    };
+    return replace_expr_fn<policy>(policy{s, d})(e);
 }
 
 expr lower_loose_bvars(expr const & e, size_t d) {
@@ -408,16 +494,21 @@ expr lift_loose_bvars(expr const & e, size_t start, size_t d) {
         return e;
     // The loose bvar range has 20 bits. Narrowing keeps the arithmetic of this hot traversal at 32 bits.
     unsigned s = static_cast<unsigned>(start);
-    return replace_tpl(e, [=](expr const & e, unsigned offset) -> optional<expr> {
-            if (is_var(e) && bvar_idx(e) >= s + offset) {
-                return some_expr(mk_bvar(bvar_idx(e) + nat(d)));
-            } else {
-                return none_expr();
-            }
-        }, true, [=](expr const & e, unsigned offset) {
-            unsigned s1 = s + offset;
-            return s1 < s || s1 >= get_loose_bvar_range(e);
-        });
+    struct policy {
+        unsigned m_start;
+        size_t m_delta;
+        bool can_skip(expr const & e, unsigned offset) const {
+            unsigned start = m_start + offset;
+            return start < m_start || start >= get_loose_bvar_range(e);
+        }
+        optional<expr> visit_unmemoized(expr const &, unsigned) const { return none_expr(); }
+        optional<expr> visit_memoized_leaf(expr const & e, unsigned) const {
+            if (is_bvar(e))
+                return some_expr(mk_bvar(bvar_idx(e) + nat(m_delta)));
+            return none_expr();
+        }
+    };
+    return replace_expr_fn<policy>(policy{s, d})(e);
 }
 
 expr lift_loose_bvars(expr const & e, size_t d) {

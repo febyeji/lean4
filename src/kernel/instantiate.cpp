@@ -12,29 +12,53 @@ Author: Leonardo de Moura
 #include "kernel/instantiate.h"
 
 namespace lean {
-expr instantiate(expr const & a, size_t start, size_t n, expr const * subst) {
-    if (start >= get_loose_bvar_range(a) || n == 0)
-        return a;
-    // The loose bvar range has 20 bits. Narrowing keeps the arithmetic of this hot traversal at 32 bits.
-    unsigned s = static_cast<unsigned>(start);
-    return replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            unsigned s1 = s + offset;
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= s1) {
-                    size_t h = s1 + n;
-                    if (h < s1 /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        return some_expr(lift_loose_bvars(subst[vidx.get_small_value() - s1], offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
+namespace {
+template<bool Reverse, typename Get>
+struct instantiate_policy {
+    unsigned m_start;
+    size_t m_count;
+    Get m_get;
+
+    bool can_skip(expr const & e, unsigned offset) const {
+        unsigned start = m_start + offset;
+        return start < m_start || start >= get_loose_bvar_range(e);
+    }
+    expr const & replacement(size_t i) const {
+        return m_get(Reverse ? m_count - i - 1 : i);
+    }
+    optional<expr> visit_unmemoized(expr const & e, unsigned offset) const {
+        if (is_bvar(e)) {
+            // A well-formed bvar index fits in the 20-bit loose bvar range.
+            unsigned i = get_loose_bvar_range(e) - 1 - (m_start + offset);
+            if (i < m_count) {
+                expr const & v = replacement(i);
+                if (offset == 0 || !has_loose_bvars(v))
+                    return some_expr(v);
             }
-            return none_expr();
-        }, true, [=](expr const & m, unsigned offset) {
-            unsigned s1 = s + offset;
-            return s1 < s || s1 >= get_loose_bvar_range(m);
-        });
+        }
+        return none_expr();
+    }
+    optional<expr> visit_memoized_leaf(expr const & e, unsigned offset) const {
+        if (!is_bvar(e)) return none_expr();
+        unsigned idx = get_loose_bvar_range(e) - 1;
+        size_t i = idx - (m_start + offset);
+        if (i < m_count)
+            return some_expr(lift_loose_bvars(replacement(i), offset));
+        return some_expr(mk_bvar(nat(idx - m_count)));
+    }
+};
+
+template<bool Reverse, typename Get>
+expr instantiate_with(expr const & e, size_t start, size_t n, Get get) {
+    if (!n || start >= get_loose_bvar_range(e))
+        return e;
+    using policy = instantiate_policy<Reverse, Get>;
+    return replace_expr_fn<policy>(policy{static_cast<unsigned>(start), n, get})(e);
+}
+}
+
+expr instantiate(expr const & a, size_t start, size_t n, expr const * subst) {
+    return instantiate_with<false>(a, start, n, [&](size_t i) -> expr const & { return subst[i]; });
 }
 
 expr instantiate(expr const & e, size_t n, expr const * s) { return instantiate(e, 0, n, s); }
@@ -53,27 +77,9 @@ extern "C" LEAN_EXPORT object * lean_expr_instantiate1(object * a0, object * e0)
 }
 
 static object * lean_expr_instantiate_core(b_obj_arg a0, size_t n, object** subst) {
-    expr const & a = reinterpret_cast<expr const &>(a0);
-    if (!has_loose_bvars(a) || n == 0) {
-        lean_inc(a0);
-        return a0;
-    }
-    expr r = replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= offset) {
-                    size_t h = offset + n;
-                    if (h < offset /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        object * v = subst[vidx.get_small_value() - offset];
-                        return some_expr(lift_loose_bvars(TO_REF(expr, v), offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
-            }
-            return none_expr();
-        }, true, [](expr const & m, unsigned offset) { return offset >= get_loose_bvar_range(m); });
-    return r.steal();
+    return instantiate_with<false>(TO_REF(expr, a0), 0, n, [&](size_t i) -> expr const & {
+        return TO_REF(expr, subst[i]);
+    }).steal();
 }
 
 extern "C" LEAN_EXPORT object * lean_expr_instantiate(b_obj_arg a, b_obj_arg subst) {
@@ -95,46 +101,13 @@ extern "C" LEAN_EXPORT object * lean_expr_instantiate_range(b_obj_arg a, b_obj_a
 }
 
 expr instantiate_rev(expr const & a, size_t n, expr const * subst) {
-    if (!has_loose_bvars(a))
-        return a;
-    return replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= offset) {
-                    size_t h = offset + n;
-                    if (h < offset /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        return some_expr(lift_loose_bvars(subst[n - (vidx.get_small_value() - offset) - 1], offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
-            }
-            return none_expr();
-        }, true, [](expr const & m, unsigned offset) { return offset >= get_loose_bvar_range(m); });
+    return instantiate_with<true>(a, 0, n, [&](size_t i) -> expr const & { return subst[i]; });
 }
 
 static object * lean_expr_instantiate_rev_core(object * a0, size_t n, object ** subst) {
-    expr const & a = reinterpret_cast<expr const &>(a0);
-    if (!has_loose_bvars(a)) {
-        lean_inc(a0);
-        return a0;
-    }
-    expr r = replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= offset) {
-                    size_t h = offset + n;
-                    if (h < offset /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        object * v = subst[n - (vidx.get_small_value() - offset) - 1];
-                        return some_expr(lift_loose_bvars(TO_REF(expr, v), offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
-            }
-            return none_expr();
-        }, true, [](expr const & m, unsigned offset) { return offset >= get_loose_bvar_range(m); });
-    return r.steal();
+    return instantiate_with<true>(TO_REF(expr, a0), 0, n, [&](size_t i) -> expr const & {
+        return TO_REF(expr, subst[i]);
+    }).steal();
 }
 
 extern "C" LEAN_EXPORT object * lean_expr_instantiate_rev(b_obj_arg a, b_obj_arg subst) {
@@ -217,15 +190,23 @@ static expr instantiate_const_lparams(expr const & e, names const & lps, levels 
 expr instantiate_lparams(expr const & e, names const & lps, levels const & ls) {
     if (!has_param_univ(e))
         return e;
-    return replace_tpl(e, [&](expr const & e, unsigned) -> optional<expr> {
-            if (is_constant(e)) {
-                return some_expr(instantiate_const_lparams(e, lps, ls));
-            } else if (is_sort(e)) {
-                return some_expr(update_sort(e, instantiate(sort_level(e), lps, ls)));
-            } else {
-                return none_expr();
+    struct policy {
+        names const &  m_lps;
+        levels const & m_ls;
+        bool can_skip(expr const & m, unsigned) const {
+            return !has_param_univ(m);
+        }
+        optional<expr> visit_unmemoized(expr const &, unsigned) const { return none_expr(); }
+        optional<expr> visit_memoized_leaf(expr const & m, unsigned) const {
+            if (is_constant(m)) {
+                return some_expr(instantiate_const_lparams(m, m_lps, m_ls));
+            } else if (is_sort(m)) {
+                return some_expr(update_sort(m, instantiate(sort_level(m), m_lps, m_ls)));
             }
-        }, true, [](expr const & e, unsigned) { return !has_param_univ(e); });
+            return none_expr();
+        }
+    };
+    return replace_expr_fn<policy, false>(policy{lps, ls})(e);
 }
 
 expr instantiate_type_lparams(constant_info const & info, levels const & ls) {

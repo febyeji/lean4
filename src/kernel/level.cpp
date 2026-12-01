@@ -274,29 +274,43 @@ level update_max(level const & l, level const & new_lhs, level const & new_rhs) 
         return mk_imax(new_lhs, new_rhs);
 }
 
+static level instantiate_level_core(level const & l, names const & ps, levels const & ls) {
+    if (!has_param(l))
+        return l;
+    switch (l.kind()) {
+    case level_kind::Zero:
+    case level_kind::MVar:
+        return l;
+    case level_kind::Param: {
+        name const & id = param_id(l);
+        names const * it1  = &ps;
+        levels const * it2 = &ls;
+        /* The assertion in instantiate ensures that !is_nil(*it2) is unnecessary, but
+           we keep it here to ensure lean_instantiate_lparams does not crash
+           at runtime when misused. */
+        while (!is_nil(*it1) && !is_nil(*it2)) {
+            if (head(*it1) == id)
+                return head(*it2);
+            it1 = &tail(*it1);
+            it2 = &tail(*it2);
+        }
+        return l;
+    }
+    case level_kind::Succ:
+        return update_succ(l, instantiate_level_core(succ_of(l), ps, ls));
+    case level_kind::Max:
+    case level_kind::IMax: {
+        level l1 = instantiate_level_core(level_lhs(l), ps, ls);
+        level l2 = instantiate_level_core(level_rhs(l), ps, ls);
+        return update_max(l, l1, l2);
+    }
+    }
+    lean_unreachable(); // LCOV_EXCL_LINE
+}
+
 level instantiate(level const & l, names const & ps, levels const & ls) {
     lean_assert(length(ps) == length(ls));
-    return replace(l, [=](level const & l) {
-            if (!has_param(l)) {
-                return some_level(l);
-            } else if (is_param(l)) {
-                name const & id = param_id(l);
-                names const *it1  = &ps;
-                levels const *it2 = &ls;
-                /* The assertion above ensures that !is_nil(*it2) is unnecessay, but we
-                   we keep it here to ensure the lean_instantiate_lparams does not crash
-                   at runtime when misused. */
-                while (!is_nil(*it1) && !is_nil(*it2)) {
-                    if (head(*it1) == id)
-                        return some_level(head(*it2));
-                    it1 = &tail(*it1);
-                    it2 = &tail(*it2);
-                }
-                return some_level(l);
-            } else {
-                return none_level();
-            }
-        });
+    return instantiate_level_core(l, ps, ls);
 }
 
 static void print(std::ostream & out, level l);

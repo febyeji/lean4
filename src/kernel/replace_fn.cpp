@@ -4,12 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
 */
-#include <vector>
-#include <memory>
-#include <utility>
-#include <unordered_map>
 #include "kernel/replace_fn.h"
-#include "util/alloc.h"
 
 namespace lean {
 
