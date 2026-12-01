@@ -412,8 +412,13 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
 optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, size_t idx) {
     if (is_string_lit(c))
         c = whnf(string_lit_to_constructor(c));
-    buffer<expr> args;
-    expr const & mk = get_app_args(c, args);
+    size_t num_args = 0;
+    expr const * head = &c;
+    while (is_app(*head)) {
+        num_args++;
+        head = &app_fn(*head);
+    }
+    expr const & mk = *head;
     if (!is_constant(mk))
         return none_expr();
     constant_info mk_info = env().get(const_name(mk));
@@ -426,10 +431,13 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, size_t
     if (mk_val.get_induct() != sname)
         return none_expr();
     size_t nparams = mk_val.get_nparams();
-    if (nparams + idx < args.size())
-        return some_expr(args[nparams + idx]);
-    else
+    if (nparams >= num_args || idx >= num_args - nparams)
         return none_expr();
+    size_t skip = num_args - nparams - idx - 1;
+    expr const * field = &c;
+    for (size_t i = 0; i < skip; i++)
+        field = &app_fn(*field);
+    return some_expr(app_arg(*field));
 }
 
 /* If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
