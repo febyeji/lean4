@@ -123,6 +123,15 @@ inline bool is_eqp(optional<expr> const & a, optional<expr> const & b) {
 inline uint64_t get_data(expr const & e) {
     return lean_ctor_get_uint64(e.raw(), lean_ctor_num_objs(e.raw())*sizeof(object*));
 }
+inline bool operator==(expr const & a, expr const & b) {
+    if (is_eqp(a, b)) return true;
+    if (get_data(a) != get_data(b)) return false;
+    if (a.kind() != b.kind()) return false;
+    return is_equal(a, b);
+}
+inline bool operator!=(expr const & a, expr const & b) {
+    return !operator==(a, b);
+}
 /* This is the implementation in Lean */
 unsigned hash_core(expr const & e);
 inline unsigned hash(expr const & e) {

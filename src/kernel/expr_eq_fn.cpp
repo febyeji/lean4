@@ -4,15 +4,10 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
 */
-#include <vector>
-#include <memory>
+#include <optional>
 #include "runtime/alloc.h"
-#include "runtime/interrupt.h"
-#include "runtime/thread.h"
 #include "kernel/expr.h"
-#include "kernel/expr_sets.h"
 #include "kernel/ptr_pair_set.h"
-#include "util/alloc.h"
 
 namespace lean {
 /**
@@ -23,16 +18,17 @@ binder information attached to lambda and Pi expressions
 */
 template<bool CompareBinderInfo>
 class expr_eq_fn {
-    ptr_pair_set m_cache;
+    std::optional<ptr_pair_set_impl<64, 4>> m_cache;
     size_t m_counter = 0;
     bool check_cache(expr const & a, expr const & b) {
         if (!is_shared(a) || !is_shared(b))
             return false;
-        return !m_cache.insert(a.raw(), reinterpret_cast<uintptr_t>(b.raw()));
+        if (!m_cache) m_cache.emplace();
+        return !m_cache->insert(a.raw(), reinterpret_cast<uintptr_t>(b.raw()));
     }
     bool apply(expr const & a, expr const & b, bool root = false) {
         if (is_eqp(a, b))          return true;
-        if (hash(a) != hash(b))    return false;
+        if (get_data(a) != get_data(b)) return false;
         if (a.kind() != b.kind())  return false;
         switch (a.kind()) {
         case expr_kind::BVar: return bvar_idx(a) == bvar_idx(b);
@@ -42,7 +38,7 @@ class expr_eq_fn {
         case expr_kind::Sort: return sort_level(a) == sort_level(b);
         default: break;
         }
-        if (!root && check_cache(a, b)) {
+        if (!root && a.kind() != expr_kind::Const && check_cache(a, b)) {
             return true;
         }
         /*
@@ -76,6 +72,8 @@ class expr_eq_fn {
             expr const * curr_a = &app_fn(a);
             expr const * curr_b = &app_fn(b);
             while (true) {
+                if (is_eqp(*curr_a, *curr_b)) return true;
+                if (get_data(*curr_a) != get_data(*curr_b)) return false;
                 if (!is_app(*curr_a)) break;
                 if (!is_app(*curr_b)) return false;
                 if (!apply(app_arg(*curr_a), app_arg(*curr_b))) return false;
