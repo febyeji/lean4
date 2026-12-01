@@ -2362,16 +2362,16 @@ def normalizeLevel (u : Level) : MetaM Level := do
   pure u.normalize
 
 /-- `whnf` with reducible transparency.-/
-def whnfR (e : Expr) : MetaM Expr :=
-  withTransparency TransparencyMode.reducible <| whnf e
+def whnfR (e : Expr) : MetaM Expr := do
+  if (← getTransparency) == .reducible then whnf e else withReducible (whnf e)
 
 /-- `whnf` with default transparency.-/
-def whnfD (e : Expr) : MetaM Expr :=
-  withTransparency TransparencyMode.default <| whnf e
+def whnfD (e : Expr) : MetaM Expr := do
+  if (← getTransparency) == .default then whnf e else withDefault (whnf e)
 
 /-- `whnf` with instances transparency.-/
-def whnfI (e : Expr) : MetaM Expr :=
-  withTransparency TransparencyMode.instances <| whnf e
+def whnfI (e : Expr) : MetaM Expr := do
+  if (← getTransparency) == .instances then whnf e else withReducibleAndInstances (whnf e)
 
 /-- `whnf` with at most instances transparency. -/
 def whnfAtMostI (e : Expr) : MetaM Expr := do

@@ -2549,7 +2549,7 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     modifyDefEqTransientCache fun c => c.insert key result
 
 private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
-  if (← getOptionFlags).lazyWhnfCore then
+  if (← getOptionFlags).lazyWhnfCore && (← getConfig).proj != .yesWithDeltaI then
     withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
   else
     whnfCore e
