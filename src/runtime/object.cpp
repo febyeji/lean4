@@ -2271,8 +2271,47 @@ extern "C" LEAN_EXPORT object * lean_string_append(object * s1, object * s2) {
     return r;
 }
 
+static inline bool string_bytes_eq(char const * p1, char const * p2, size_t n) {
+    if (n >= 8) {
+        if (LEAN_UNLIKELY(n > 64))
+            return std::memcmp(p1, p2, n) == 0;
+        uint64_t a, b;
+        std::memcpy(&a, p1 + n - 8, 8);
+        std::memcpy(&b, p2 + n - 8, 8);
+        if (a != b) return false;
+        size_t rem = n - 8;
+        while (rem >= 8) {
+            std::memcpy(&a, p1, 8);
+            std::memcpy(&b, p2, 8);
+            if (a != b) return false;
+            p1 += 8; p2 += 8; rem -= 8;
+        }
+        if (rem > 0) {
+            std::memcpy(&a, p1, 8);
+            std::memcpy(&b, p2, 8);
+            return a == b;
+        }
+        return true;
+    }
+    if (n >= 4) {
+        uint32_t a, b, c, d;
+        std::memcpy(&a, p1, 4);
+        std::memcpy(&b, p2, 4);
+        std::memcpy(&c, p1 + n - 4, 4);
+        std::memcpy(&d, p2 + n - 4, 4);
+        return (a == b) & (c == d);
+    }
+    if (n >= 2) {
+        uint16_t a, b;
+        std::memcpy(&a, p1, 2);
+        std::memcpy(&b, p2, 2);
+        return (a == b) & (p1[n - 1] == p2[n - 1]);
+    }
+    return n == 0 || *p1 == *p2;
+}
+
 extern "C" LEAN_EXPORT bool lean_string_eq_cold(b_lean_obj_arg s1, b_lean_obj_arg s2) {
-    return std::memcmp(lean_string_cstr(s1), lean_string_cstr(s2), lean_string_size(s1)) == 0;
+    return string_bytes_eq(lean_string_cstr(s1), lean_string_cstr(s2), lean_string_size(s1));
 }
 
 extern "C" LEAN_EXPORT bool lean_sarray_eq_cold(b_lean_obj_arg a1, b_lean_obj_arg a2) {
@@ -2917,36 +2956,46 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
 // =======================================
 // Name primitives
 
-extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) {
-    if (n1 == n2)
-        return true;
-    if (lean_is_scalar(n1) != lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
-        return false;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint8 lean_name_eq_slow(b_lean_obj_arg n1, b_lean_obj_arg n2) {
     while (true) {
         lean_assert(!lean_is_scalar(n1));
         lean_assert(!lean_is_scalar(n2));
         lean_assert(n1 && n2);
-        if (lean_ptr_tag(n1) != lean_ptr_tag(n2))
+        unsigned t1 = lean_ptr_tag(n1);
+        if (t1 != lean_ptr_tag(n2))
             return false;
-        if (lean_ptr_tag(n1) == 1) {
-            if (!lean_string_eq(lean_ctor_get(n1, 1), lean_ctor_get(n2, 1)))
-                return false;
-        } else {
-            if (!lean_nat_eq(lean_ctor_get(n1, 1), lean_ctor_get(n2, 1)))
-                return false;
+        lean_object * v1 = lean_ctor_get(n1, 1);
+        lean_object * v2 = lean_ctor_get(n2, 1);
+        if (v1 != v2) {
+            if (t1 == 1) {
+                size_t sz1 = lean_string_size(v1);
+                if (sz1 != lean_string_size(v2))
+                    return false;
+                if (!string_bytes_eq(lean_string_cstr(v1), lean_string_cstr(v2), sz1 - 1))
+                    return false;
+            } else {
+                if (lean_is_scalar(v1) || lean_is_scalar(v2) || !lean_nat_big_eq(v1, v2))
+                    return false;
+            }
         }
         n1 = lean_ctor_get(n1, 0);
         n2 = lean_ctor_get(n2, 0);
         if (n1 == n2)
             return true;
-        if (lean_is_scalar(n1) != lean_is_scalar(n2))
+        if (lean_is_scalar(n1) || lean_is_scalar(n2))
             return false;
-        /*
-        // The `return false` in the following `if` is seldom reached.
-        if (lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
-            return false;
-        */
     }
+}
+
+extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) {
+    if (n1 == n2)
+        return true;
+    if (lean_is_scalar(n1) || lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
+        return false;
+    return lean_name_eq_slow(n1, n2);
 }
 
 // =======================================
