@@ -1170,13 +1170,16 @@ where
   whnfUncached (e : Expr) : MetaM Expr :=
     withTraceNode `Meta.whnf (fun _ => return m!"Non-easy whnf: {e}") do
       checkSystem "whnf"
+      let unfoldConstOrApp (e : Expr) : MetaM Expr := do
+        match (← unfoldDefinition? e) with
+        | some e' => whnfImp e'
+        | none => return e
+      if e.isConst && !(← readThe Core.Context).options.hasTrace then
+        return ← unfoldConstOrApp e
       let e' ← whnfCore e
       match (← reduceNat? e') with
       | some v => return v
-      | none   =>
-        match (← unfoldDefinition? e') with
-        | some e'' => whnfImp e''
-        | none => return e'
+      | none => unfoldConstOrApp e'
 
 /-- If `e` is a projection function that satisfies `p`, then reduce it -/
 def reduceProjOf? (e : Expr) (p : Name → Bool) : MetaM (Option Expr) := do
